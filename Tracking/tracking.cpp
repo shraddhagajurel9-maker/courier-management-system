@@ -1,16 +1,14 @@
-// Tracking.cpp - Tracking and Delivery Management module
+// tracking.cpp - Tracking and Delivery Management module
+// Uses the shared Courier record, Billing (charge) and FileManager (file access).
 #include <iostream>
-#include <fstream>
+#include<string>
 #include <cstring>
-#include <cstdio>
 #include <cstdlib>
-#include "Tracking.h"
+#include <vector>
+#include "tracking.h"
+#include "Billing/Billing.h"
+#include "Billing/FileManager.h"
 using namespace std;
-
-// Common data file (shared with other members)
-static const char* FILE_NAME = "data/couriers.dat";
-// Temporary file used only while deleting; removed afterwards
-static const char* TEMP_FILE = "data/temp.dat";
 
 // The 5 allowed delivery statuses
 static const int STATUS_COUNT = 5;
@@ -25,48 +23,36 @@ static const char* statusList[STATUS_COUNT] = {
 static void readText(const char* prompt, char* buffer, int size) {
     cout << prompt;
     cin.getline(buffer, size);
+    if (!cin) {                 // line too long or input closed: recover
+        cin.clear();
+        if (cin.rdbuf()->in_avail() > 0) cin.ignore(1000, '\n');
+        buffer[size - 1] = '\0';
+    }
 }
 
 // ---------------------------------------------------------
-// Helper: overwrite the record having this tracking ID
-// with the updated object. All other records stay as they are.
+// Helper: read a whole number (tracking ID or menu choice)
+// Returns 0 when the input is not a number.
 // ---------------------------------------------------------
-static bool replaceRecord(const char* id, const Courier &updated) {
-    fstream file(FILE_NAME, ios::in | ios::out | ios::binary);
-    if (!file) return false;
-
-    Courier c;
-    while (true) {
-        streampos pos = file.tellg();                 // position of this record
-        if (!file.read((char*)&c, sizeof(c))) break;  // end of file
-        if (strcmp(c.getTrackingID(), id) == 0) {
-            file.seekp(pos);                          // go back to its start
-            file.write((const char*)&updated, sizeof(updated));
-            file.close();
-            return true;
-        }
-    }
-    file.close();
-    return false;
+static int readInt(const char* prompt) {
+    char text[30];
+    readText(prompt, text, 30);
+    return atoi(text);
 }
 
 // ---------------------------------------------------------
-// 1. Search courier by tracking ID
+// Helper: copy text into a fixed-size field without overflow
 // ---------------------------------------------------------
-bool searchCourier(const char* id, Courier &result) {
-    ifstream file(FILE_NAME, ios::binary);
-    if (!file) return false;                          // file missing or empty
+static void copyText(char* dest, int destSize, const char* src) {
+    strncpy(dest, src, destSize - 1);
+    dest[destSize - 1] = '\0';
+}
 
-    Courier c;
-    while (file.read((char*)&c, sizeof(c))) {
-        if (strcmp(c.getTrackingID(), id) == 0) {
-            result = c;                               // give record back to caller
-            file.close();
-            return true;
-        }
-    }
-    file.close();
-    return false;
+// ---------------------------------------------------------
+// 1. Search courier by tracking ID (file access is FileManager's job)
+// ---------------------------------------------------------
+bool searchCourier(int id, Courier &result) {
+    return FileManager::findCourier(id, result);
 }
 
 // ---------------------------------------------------------
@@ -74,11 +60,11 @@ bool searchCourier(const char* id, Courier &result) {
 // ---------------------------------------------------------
 void displaySenderReceiverDetails(const Courier &c) {
     cout << "\n--- Sender Details ---\n";
-    cout << "Name    : " << c.getSenderName() << endl;
-    cout << "Contact : " << c.getSenderContact() << endl;
+    cout << "Name    : " << c.senderName << endl;
+    cout << "Contact : " << c.senderContact << endl;
     cout << "\n--- Receiver Details ---\n";
-    cout << "Name    : " << c.getReceiverName() << endl;
-    cout << "Contact : " << c.getReceiverContact() << endl;
+    cout << "Name    : " << c.receiverName << endl;
+    cout << "Contact : " << c.receiverContact << endl;
 }
 
 // ---------------------------------------------------------
@@ -86,24 +72,24 @@ void displaySenderReceiverDetails(const Courier &c) {
 // ---------------------------------------------------------
 void displayParcelInfo(const Courier &c) {
     cout << "\n--- Parcel Information ---\n";
-    cout << "Tracking ID      : " << c.getTrackingID() << endl;
-    cout << "Pickup Address   : " << c.getPickupAddress() << endl;
-    cout << "Delivery Address : " << c.getDeliveryAddress() << endl;
-    cout << "Weight           : " << c.getWeight() << " kg" << endl;
-    cout << "Delivery Charge  : " << c.getDeliveryCharge() << endl;
+    cout << "Tracking ID      : " << c.trackingID << endl;
+    cout << "Pickup Address   : " << c.pickupAddress << endl;
+    cout << "Delivery Address : " << c.deliveryAddress << endl;
+    cout << "Weight           : " << c.weight << " kg" << endl;
+    cout << "Delivery Charge  : NPR " << c.deliveryCharge << endl;
 }
 
 // ---------------------------------------------------------
 // 4. Show current delivery status
 // ---------------------------------------------------------
 void showDeliveryStatus(const Courier &c) {
-    cout << "\nCurrent Status : " << c.getDeliveryStatus() << endl;
+    cout << "\nCurrent Status : " << c.deliveryStatus << endl;
 }
 
 // ---------------------------------------------------------
 // Track a courier: search + show everything
 // ---------------------------------------------------------
-void trackCourier(const char* id) {
+void trackCourier(int id) {
     Courier c;
     if (!searchCourier(id, c)) {
         cout << "\nNo courier found with tracking ID: " << id << endl;
@@ -116,10 +102,11 @@ void trackCourier(const char* id) {
 
 // ---------------------------------------------------------
 // 5. Update courier information
-//    (press Enter to keep the old value; tracking ID and
-//     charge are not editable here)
+//    (press Enter to keep the old value; tracking ID is not
+//     editable. If the weight changes, the charge is
+//     recalculated by Billing so the receipt stays correct.)
 // ---------------------------------------------------------
-bool updateCourierInfo(const char* id) {
+bool updateCourierInfo(int id) {
     Courier c;
     if (!searchCourier(id, c)) {
         cout << "\nNo courier found with tracking ID: " << id << endl;
@@ -129,36 +116,39 @@ bool updateCourierInfo(const char* id) {
     cout << "\nLeave a field empty and press Enter to keep the old value.\n";
     char text[100];
 
-    cout << "\nSender Name [" << c.getSenderName() << "]: ";
-    readText("", text, 100);
-    if (strlen(text) > 0) c.setSenderName(text);
+    readText((string("\nSender Name [") + c.senderName + "]: ").c_str(), text, 100);
+    if (strlen(text) > 0) copyText(c.senderName, sizeof(c.senderName), text);
 
-    cout << "Sender Contact [" << c.getSenderContact() << "]: ";
-    readText("", text, 100);
-    if (strlen(text) > 0) c.setSenderContact(text);
+    readText((string("Sender Contact [") + c.senderContact + "]: ").c_str(), text, 100);
+    if (strlen(text) > 0) copyText(c.senderContact, sizeof(c.senderContact), text);
 
-    cout << "Receiver Name [" << c.getReceiverName() << "]: ";
-    readText("", text, 100);
-    if (strlen(text) > 0) c.setReceiverName(text);
+    readText((string("Receiver Name [") + c.receiverName + "]: ").c_str(), text, 100);
+    if (strlen(text) > 0) copyText(c.receiverName, sizeof(c.receiverName), text);
 
-    cout << "Receiver Contact [" << c.getReceiverContact() << "]: ";
-    readText("", text, 100);
-    if (strlen(text) > 0) c.setReceiverContact(text);
+    readText((string("Receiver Contact [") + c.receiverContact + "]: ").c_str(), text, 100);
+    if (strlen(text) > 0) copyText(c.receiverContact, sizeof(c.receiverContact), text);
 
-    cout << "Pickup Address [" << c.getPickupAddress() << "]: ";
-    readText("", text, 100);
-    if (strlen(text) > 0) c.setPickupAddress(text);
+    readText((string("Pickup Address [") + c.pickupAddress + "]: ").c_str(), text, 100);
+    if (strlen(text) > 0) copyText(c.pickupAddress, sizeof(c.pickupAddress), text);
 
-    cout << "Delivery Address [" << c.getDeliveryAddress() << "]: ";
-    readText("", text, 100);
-    if (strlen(text) > 0) c.setDeliveryAddress(text);
+    readText((string("Delivery Address [") + c.deliveryAddress + "]: ").c_str(), text, 100);
+    if (strlen(text) > 0) copyText(c.deliveryAddress, sizeof(c.deliveryAddress), text);
 
-    cout << "Weight in kg [" << c.getWeight() << "]: ";
+    cout << "Weight in kg [" << c.weight << "]: ";
     readText("", text, 100);
-    if (strlen(text) > 0 && atof(text) > 0) c.setWeight((float)atof(text));
+    bool weightChanged = false;
+    if (strlen(text) > 0 && atof(text) > 0) {
+        c.weight = (float)atof(text);
+        weightChanged = true;
+    }
 
-    if (replaceRecord(id, c)) {
+    if (weightChanged)
+        Billing::applyCharge(c);            // new weight -> new delivery charge
+
+    if (FileManager::updateCourier(c)) {
         cout << "\nCourier information updated successfully.\n";
+        if (weightChanged)
+            cout << "Delivery charge recalculated: NPR " << c.deliveryCharge << endl;
         return true;
     }
     cout << "\nError: could not save the changes.\n";
@@ -168,7 +158,7 @@ bool updateCourierInfo(const char* id) {
 // ---------------------------------------------------------
 // 6. Update delivery status
 // ---------------------------------------------------------
-bool updateDeliveryStatus(const char* id) {
+bool updateDeliveryStatus(int id) {
     Courier c;
     if (!searchCourier(id, c)) {
         cout << "\nNo courier found with tracking ID: " << id << endl;
@@ -176,31 +166,27 @@ bool updateDeliveryStatus(const char* id) {
     }
 
     // A finished courier should not be changed again
-    if (strcmp(c.getDeliveryStatus(), "Delivered") == 0 ||
-        strcmp(c.getDeliveryStatus(), "Cancelled") == 0) {
-        cout << "\nStatus is already '" << c.getDeliveryStatus()
+    if (strcmp(c.deliveryStatus, "Delivered") == 0 ||
+        strcmp(c.deliveryStatus, "Cancelled") == 0) {
+        cout << "\nStatus is already '" << c.deliveryStatus
              << "'. It cannot be changed.\n";
         return false;
     }
 
-    cout << "\nCurrent Status: " << c.getDeliveryStatus() << endl;
+    cout << "\nCurrent Status: " << c.deliveryStatus << endl;
     cout << "Select new status:\n";
     for (int i = 0; i < STATUS_COUNT; i++)
         cout << "  " << i + 1 << ". " << statusList[i] << endl;
-    cout << "Enter choice (1-" << STATUS_COUNT << "): ";
 
-    char text[20];
-    cin.getline(text, 20);
-    int choice = atoi(text);
-
+    int choice = readInt("Enter choice (1-5): ");
     if (choice < 1 || choice > STATUS_COUNT) {
         cout << "\nInvalid choice. Status not changed.\n";
         return false;
     }
 
-    c.setDeliveryStatus(statusList[choice - 1]);
+    copyText(c.deliveryStatus, sizeof(c.deliveryStatus), statusList[choice - 1]);
 
-    if (replaceRecord(id, c)) {
+    if (FileManager::updateCourier(c)) {
         cout << "\nStatus updated to: " << statusList[choice - 1] << endl;
         return true;
     }
@@ -210,11 +196,10 @@ bool updateDeliveryStatus(const char* id) {
 
 // ---------------------------------------------------------
 // 7. Delete courier record
-//    Copies every OTHER record to a temp file, then replaces
-//    the original file. The original is touched only after
-//    the copy is complete.
+//    Loads all records, leaves out the one to delete, and
+//    rewrites the file through FileManager::saveAll.
 // ---------------------------------------------------------
-bool deleteCourier(const char* id) {
+bool deleteCourier(int id) {
     Courier c;
     if (!searchCourier(id, c)) {
         cout << "\nNo courier found with tracking ID: " << id << endl;
@@ -223,35 +208,22 @@ bool deleteCourier(const char* id) {
 
     // Ask for confirmation
     char answer[10];
-    cout << "\nDelete courier " << id << "? (y/n): ";
-    cin.getline(answer, 10);
+    readText(("\nDelete courier " + to_string(id) + "? (y/n): ").c_str(), answer, 10);
     if (answer[0] != 'y' && answer[0] != 'Y') {
         cout << "Delete cancelled.\n";
         return false;
     }
 
-    ifstream in(FILE_NAME, ios::binary);
-    ofstream out(TEMP_FILE, ios::binary);
-    if (!in || !out) {
-        cout << "\nError: could not open files. Nothing deleted.\n";
+    vector<Courier> all = FileManager::loadAll();
+    vector<Courier> keep;
+    for (size_t i = 0; i < all.size(); i++)
+        if (all[i].trackingID != id)
+            keep.push_back(all[i]);
+
+    if (!FileManager::saveAll(keep)) {
+        cout << "\nError: could not rewrite the data file. Nothing deleted.\n";
         return false;
     }
-
-    // Copy all records except the one to delete
-    while (in.read((char*)&c, sizeof(c))) {
-        if (strcmp(c.getTrackingID(), id) != 0)
-            out.write((char*)&c, sizeof(c));
-    }
-    in.close();
-    out.close();
-
-    // Replace the old file with the temp file
-    if (remove(FILE_NAME) != 0) {
-        cout << "\nError: could not replace data file. Nothing deleted.\n";
-        remove(TEMP_FILE);
-        return false;
-    }
-    rename(TEMP_FILE, FILE_NAME);
 
     cout << "\nCourier record deleted successfully.\n";
     return true;
@@ -262,8 +234,6 @@ bool deleteCourier(const char* id) {
 // ---------------------------------------------------------
 void trackingMenu() {
     int choice;
-    char id[30];
-    char text[10];
 
     do {
         cout << "\n===== TRACKING & DELIVERY MANAGEMENT =====\n";
@@ -272,22 +242,19 @@ void trackingMenu() {
         cout << "3. Update Delivery Status\n";
         cout << "4. Delete Courier Record\n";
         cout << "0. Back\n";
-        cout << "Enter choice: ";
-        cin.getline(text, 10);
-        choice = atoi(text);
+        choice = readInt("Enter choice: ");
+        if (!cin) return;                       // input closed
 
         if (choice >= 1 && choice <= 4) {
-            cout << "Enter Tracking ID: ";
-            cin.getline(id, 30);
-        }
-
-        switch (choice) {
-            case 1: trackCourier(id);        break;
-            case 2: updateCourierInfo(id);   break;
-            case 3: updateDeliveryStatus(id);break;
-            case 4: deleteCourier(id);       break;
-            case 0: break;
-            default: cout << "Invalid choice!\n";
+            int id = readInt("Enter Tracking ID: ");
+            switch (choice) {
+                case 1: trackCourier(id);         break;
+                case 2: updateCourierInfo(id);    break;
+                case 3: updateDeliveryStatus(id); break;
+                case 4: deleteCourier(id);        break;
+            }
+        } else if (choice != 0) {
+            cout << "Invalid choice!\n";
         }
     } while (choice != 0);
 }

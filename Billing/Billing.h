@@ -1,7 +1,6 @@
 // Billing.h  -- Billing module (charge calculation, cost display, receipt)
 #ifndef BILLING_H
 #define BILLING_H
-
 #include "courier.h"
 
 class Billing {
